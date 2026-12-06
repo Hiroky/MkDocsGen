@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadProjectEnv } from "../config/env.js";
-import { loadConfig } from "../config/load.js";
+import { applyProjectEnv } from "../config/env.js";
+import { loadConfigWithEnvironment } from "../config/load.js";
 import type { ResolvedConfig } from "../config/schema.js";
 import { Logger, type BuildLogger } from "../logger.js";
 import { createConverter } from "../markdown/convert.js";
@@ -126,12 +126,14 @@ export async function runBuild(
   // ロガーが渡されなかった場合はオプションのverbose設定をもとに標準ロガーを生成する
   const effectiveLogger = toLogger(logger, options.verbose);
 
-  // 設定を読み込む（失敗時はConfigErrorがそのまま上へ伝播しCLIが表示する）
-  const config = loadConfig(options.configPath);
+  // 設定を読み込み、環境変数を展開・検証する（失敗時はConfigErrorがそのまま上へ伝播しCLIが表示する）
+  // 展開に使った.envの読込結果も受け取り、後段のprocess.env反映で二重に読まないようにする
+  const { config, environment } = loadConfigWithEnvironment(options.configPath);
   effectiveLogger.debug(`設定を読み込みました: ${config.configPath}`);
 
-  // mkdocsgen.ymlと同じフォルダの.envがあれば読み込む（プラグインより前・シェルのenvは上書きしない）
-  const loadedEnvKeys = loadProjectEnv(config.configDir);
+  // 既存プラグインがprocess.envを直接参照できるよう、検証済みの設定を得てから.envの値を反映する
+  // （プラグインより前・シェルのenvは上書きしない）
+  const loadedEnvKeys = applyProjectEnv(environment.projectEntries);
   if (loadedEnvKeys.length > 0) {
     effectiveLogger.debug(`.envから環境変数を読み込みました: ${loadedEnvKeys.join(", ")}`);
   }

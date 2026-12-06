@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BuildError, runBuild } from "../../src/build/pipeline.js";
+import { ConfigError } from "../../src/config/load.js";
 import { Logger } from "../../src/logger.js";
 import { copyBasicSite } from "./helpers.js";
 
@@ -270,5 +271,158 @@ describe("runBuild", () => {
       const html = fs.readFileSync(path.join(fixture.outputDir, relPath), "utf-8");
       expect(html).toMatchSnapshot();
     });
+  });
+});
+
+describe("runBuild の環境変数展開", () => {
+  afterEach(() => {
+    // テストで反映・差し替えた環境変数を確実に元へ戻す
+    vi.unstubAllEnvs();
+    delete process.env.MKDOCSGEN_BT_TITLE;
+    delete process.env.MKDOCSGEN_BT_OUT;
+    delete process.env.MKDOCSGEN_BT_PLUGIN_VALUE;
+  });
+
+  it("titleとoutput_dirを.envとOS環境変数で展開してビルドする", async () => {
+    vi.stubEnv("MKDOCSGEN_BT_TITLE", "CI Documentation");
+    const { root, configPath } = createBuildProject({
+      yml: [
+        "site:",
+        "  title: '${MKDOCSGEN_BT_TITLE:-My Documentation}'",
+        "docs_dir: docs",
+        "output_dir: '${MKDOCSGEN_BT_OUT:-site}'"
+      ].join("\n") + "\n"
+    });
+    fs.writeFileSync(path.join(root, ".env"), "MKDOCSGEN_BT_TITLE=Internal\nMKDOCSGEN_BT_OUT=build/site\n", "utf-8");
+
+    await runBuild({ configPath, strict: false, clean: false, verbose: false }, silentLogger());
+
+    const html = fs.readFileSync(path.join(root, "build/site/index.html"), "utf-8");
+    expect(html).toContain("CI Documentation");
+    expect(fs.existsSync(path.join(root, "site"))).toBe(false);
+  });
+
+  it("プラグインが参照するprocess.envと展開結果が同じ.envの値になる", async () => {
+    const { root, configPath } = createBuildProject({
+      yml: [
+        "site:",
+        "  title: T",
+        "docs_dir: docs",
+        "output_dir: site",
+        "plugins:",
+        "  - path: '${MKDOCSGEN_BT_PLUGIN_DIR:-./plugins}/probe.mjs'",
+        "    options:",
+        "      expanded: '${MKDOCSGEN_BT_PLUGIN_VALUE}'"
+      ].join("\n") + "\n"
+    });
+    fs.writeFileSync(path.join(root, ".env"), "MKDOCSGEN_BT_PLUGIN_VALUE=from-dotenv\n", "utf-8");
+    fs.mkdirSync(path.join(root, "plugins"), { recursive: true });
+    // configResolved時点のoptionsとprocess.envの値をファイルへ書き出すプラグイン
+    fs.writeFileSync(path.join(root, "plugins/probe.mjs"), [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      "export default function createPlugin(options) {",
+      "  return {",
+      "    name: 'probe',",
+      "    configResolved(config) {",
+      "      const record = { option: options.expanded, env: process.env.MKDOCSGEN_BT_PLUGIN_VALUE };",
+      "      fs.writeFileSync(path.join(config.configDir, 'probe.json'), JSON.stringify(record));",
+      "    }",
+      "  };",
+      "}"
+    ].join("\n"), "utf-8");
+
+    await runBuild({ configPath, strict: false, clean: false, verbose: false }, silentLogger());
+
+    const record = JSON.parse(fs.readFileSync(path.join(root, "probe.json"), "utf-8"));
+    expect(record).toEqual({ option: "from-dotenv", env: "from-dotenv" });
+  });
+
+  it("未定義変数があると--cleanでも出力を削除せずConfigErrorで止まる", async () => {
+    const { root, configPath } = createBuildProject({
+      yml: [
+        "site:",
+        "  title: '${MKDOCSGEN_BT_UNDEFINED}'",
+        "docs_dir: docs",
+        "output_dir: site"
+      ].join("\n") + "\n"
+    });
+    const sentinel = path.join(root, "site/sentinel.txt");
+    fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+    fs.writeFileSync(sentinel, "keep", "utf-8");
+
+    await expect(runBuild({ configPath, strict: false, clean: true, verbose: false }, silentLogger()))
+      .rejects.toThrow(ConfigError);
+    expect(fs.existsSync(sentinel)).toBe(true);
+  });
+
+  it.each([
+    [".", "プロジェクトルート"],
+    ["", "空文字（プロジェクトルート）"],
+    ["docs", "docs_dirと同じ"],
+    ["../outside", "プロジェクト外"]
+  ])("展開後のoutput_dirが危険な場合（%s: %s）は--cleanを拒否する", async (outputDir) => {
+    vi.stubEnv("MKDOCSGEN_BT_OUT", outputDir);
+    const { root, configPath } = createBuildProject({
+      yml: [
+        "site:",
+        "  title: Unsafe",
+        "docs_dir: docs",
+        "output_dir: '${MKDOCSGEN_BT_OUT}'"
+      ].join("\n") + "\n"
+    });
+
+    await expect(runBuild({ configPath, strict: false, clean: true, verbose: false }, silentLogger()))
+      .rejects.toThrow(BuildError);
+    // ソースが消えていないこと
+    expect(fs.existsSync(path.join(root, "docs/index.md"))).toBe(true);
+  });
+
+  it("展開後の安全なoutput_dirでは--cleanで対象出力だけを削除して再生成する", async () => {
+    vi.stubEnv("MKDOCSGEN_BT_OUT", "build/site");
+    const { root, configPath } = createBuildProject({
+      yml: [
+        "site:",
+        "  title: Clean",
+        "docs_dir: docs",
+        "output_dir: '${MKDOCSGEN_BT_OUT}'"
+      ].join("\n") + "\n"
+    });
+    const junk = path.join(root, "build/site/junk.txt");
+    const sibling = path.join(root, "build/keep.txt");
+    fs.mkdirSync(path.dirname(junk), { recursive: true });
+    fs.writeFileSync(junk, "old", "utf-8");
+    fs.writeFileSync(sibling, "keep", "utf-8");
+
+    await runBuild({ configPath, strict: false, clean: true, verbose: false }, silentLogger());
+
+    expect(fs.existsSync(junk)).toBe(false);
+    expect(fs.existsSync(sibling)).toBe(true);
+    expect(fs.existsSync(path.join(root, "build/site/index.html"))).toBe(true);
+  });
+
+  it("Confluenceのoptions.passwordは${...}で書いても従来通り拒否し、値をエラーに含めない", async () => {
+    vi.stubEnv("MKDOCSGEN_BT_SECRET", "super-secret-password");
+    const { configPath } = createBuildProject({
+      yml: [
+        "site:",
+        "  title: T",
+        "docs_dir: docs",
+        "output_dir: site",
+        "plugins:",
+        "  - builtin: confluence-export",
+        "    options:",
+        "      space: DOCS",
+        "      dryRun: true",
+        "      password: '${MKDOCSGEN_BT_SECRET}'"
+      ].join("\n") + "\n"
+    });
+
+    const error = await runBuild({ configPath, strict: false, clean: false, verbose: false }, silentLogger())
+      .then(() => undefined, (reason: unknown) => reason as Error);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error!.message).toContain("options.password");
+    expect(error!.message).not.toContain("super-secret-password");
   });
 });

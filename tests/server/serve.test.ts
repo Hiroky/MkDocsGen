@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import WebSocket from "ws";
+import { ConfigError } from "../../src/config/load.js";
+import type { ResolvedConfig } from "../../src/config/schema.js";
+import { assertServeSettingsUnchanged } from "../../src/server/serve.js";
 import { createTempProject, safeRmSync, silentLogger, sleep } from "./helpers.js";
 
 /** 起動したserveのクローズ関数を集めてafterEachで確実に止める */
@@ -254,4 +257,219 @@ describe("runServe", () => {
       safeRmSync(root);
     }
   }, 30000);
+});
+
+/**
+ * WebSocketへ接続し、接続後にtriggerを実行して、predicateを満たすメッセージが届くまで待つ
+ */
+function waitForServeMessage(
+  port: number,
+  trigger: () => void,
+  predicate: (messages: Array<{ type: string; message?: string }>) => boolean,
+  timeoutMs = 18000
+): Promise<Array<{ type: string; message?: string }>>
+{
+  return new Promise((resolve, reject) => {
+    const messages: Array<{ type: string; message?: string }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/__mkdocsgen/ws`);
+    const timer = setTimeout(() => {
+      ws.close();
+      reject(new Error(`メッセージ待ちがタイムアウトしました: ${JSON.stringify(messages)}`));
+    }, timeoutMs);
+
+    ws.on("message", (data) => {
+      // 受信したメッセージを溜め、条件を満たしたら完了にする
+      messages.push(JSON.parse(String(data)) as { type: string; message?: string });
+      if (predicate(messages)) {
+        clearTimeout(timer);
+        ws.close();
+        resolve(messages);
+      }
+    });
+    ws.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    // 接続完了後に変更を加える（接続前の通知を取りこぼさない）
+    ws.on("open", async () => {
+      try {
+        await sleep(300);
+        trigger();
+      } catch (error) {
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
+  });
+}
+
+/**
+ * serve用の設定ファイルを書き出す
+ */
+function writeServeConfig(root: string, lines: string[]): void
+{
+  fs.writeFileSync(path.join(root, "mkdocsgen.yml"), lines.join("\n") + "\n", "utf-8");
+}
+
+describe("runServe の環境変数展開", () => {
+  afterEach(() => {
+    // serve起動時に.envから反映された値を消して他テストへ影響させない
+    delete process.env.MKDOCSGEN_ST_TITLE;
+    delete process.env.MKDOCSGEN_ST_ADDED;
+  });
+
+  it("起動時の環境スナップショットでYAML再読込を展開し、.envの変更は再起動まで反映しない", async () => {
+    const { runServe } = await import("../../src/server/serve.js");
+    const root = createTempProject();
+    fs.writeFileSync(path.join(root, ".env"), "MKDOCSGEN_ST_TITLE=first\n", "utf-8");
+    writeServeConfig(root, [
+      "site:",
+      "  title: '${MKDOCSGEN_ST_TITLE} / ${MKDOCSGEN_ST_SUFFIX:-v1}'",
+      "docs_dir: docs",
+      "output_dir: site"
+    ]);
+    let handle: { close: () => Promise<void>; port: number } | undefined;
+
+    try {
+      handle = await runServe({ configPath: path.join(root, "mkdocsgen.yml"), port: 0, verbose: false }, silentLogger());
+      closers.push(() => handle!.close());
+      const initialHtml = await (await fetch(`http://127.0.0.1:${handle.port}/index.html`)).text();
+      expect(initialHtml).toContain("first / v1");
+
+      await waitForServeMessage(handle.port, () => {
+        // .envの値変更・追加と、YAMLの式の変更を同時に行う
+        fs.writeFileSync(path.join(root, ".env"), "MKDOCSGEN_ST_TITLE=second\nMKDOCSGEN_ST_ADDED=added\n", "utf-8");
+        writeServeConfig(root, [
+          "site:",
+          "  title: '${MKDOCSGEN_ST_TITLE} / ${MKDOCSGEN_ST_ADDED:-not-reloaded} / ${MKDOCSGEN_ST_SUFFIX:-v2}'",
+          "docs_dir: docs",
+          "output_dir: site"
+        ]);
+      }, (messages) => messages.some((m) => m.type === "reload"));
+
+      // YAMLの式・デフォルト値の変更は反映され、.envの変更は起動時の値のまま
+      const html = await (await fetch(`http://127.0.0.1:${handle.port}/index.html`)).text();
+      expect(html).toContain("first / not-reloaded / v2");
+    } finally {
+      if (handle) {
+        await handle.close();
+      }
+      safeRmSync(root);
+    }
+  }, 30000);
+
+  it("未定義変数を保存するとerrorを通知してサーバーを継続し、修正後に復旧する", async () => {
+    const { runServe } = await import("../../src/server/serve.js");
+    const root = createTempProject();
+    let handle: { close: () => Promise<void>; port: number } | undefined;
+
+    try {
+      handle = await runServe({ configPath: path.join(root, "mkdocsgen.yml"), port: 0, verbose: false }, silentLogger());
+      closers.push(() => handle!.close());
+
+      let fixed = false;
+      const messages = await waitForServeMessage(handle.port, () => {
+        writeServeConfig(root, ["site:", "  title: '${MKDOCSGEN_ST_UNDEFINED}'", "docs_dir: docs", "output_dir: site"]);
+      }, (received) => {
+        // 最初のerrorを受けたら、その時点でも旧サイトが配信されていることを確認してから修正する
+        if (!fixed && received.some((m) => m.type === "error")) {
+          fixed = true;
+          writeServeConfig(root, ["site:", "  title: '${MKDOCSGEN_ST_UNDEFINED:-Recovered}'", "docs_dir: docs", "output_dir: site"]);
+        }
+        return fixed && received.some((m) => m.type === "reload");
+      });
+
+      const errorMessage = messages.find((m) => m.type === "error")?.message ?? "";
+      expect(errorMessage).toContain("site.title: 環境変数 MKDOCSGEN_ST_UNDEFINED が未設定です");
+      const html = await (await fetch(`http://127.0.0.1:${handle.port}/index.html`)).text();
+      expect(html).toContain("Recovered");
+    } finally {
+      if (handle) {
+        await handle.close();
+      }
+      safeRmSync(root);
+    }
+  }, 30000);
+
+  it("YAML再読込でoutput_dirが変わると再起動を促すerrorにし、旧配信を継続する", async () => {
+    const { runServe } = await import("../../src/server/serve.js");
+    const root = createTempProject();
+    let handle: { close: () => Promise<void>; port: number } | undefined;
+
+    try {
+      handle = await runServe({ configPath: path.join(root, "mkdocsgen.yml"), port: 0, verbose: false }, silentLogger());
+      closers.push(() => handle!.close());
+
+      const messages = await waitForServeMessage(handle.port, () => {
+        writeServeConfig(root, ["site:", "  title: Moved", "docs_dir: docs", "output_dir: other_site"]);
+      }, (received) => received.some((m) => m.type === "error"));
+
+      expect(messages.find((m) => m.type === "error")?.message).toContain("output_dir: 開発サーバーの再起動が必要です");
+      // 新しい出力先へは書き込まず、旧サイトの配信が続いている
+      expect(fs.existsSync(path.join(root, "other_site"))).toBe(false);
+      const res = await fetch(`http://127.0.0.1:${handle.port}/index.html`);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain("Serve Demo");
+    } finally {
+      if (handle) {
+        await handle.close();
+      }
+      safeRmSync(root);
+    }
+  }, 30000);
+
+  it("--port指定中は設定ファイルのserve.portを変えても再ビルドできる", async () => {
+    const { runServe } = await import("../../src/server/serve.js");
+    const root = createTempProject();
+    let handle: { close: () => Promise<void>; port: number } | undefined;
+
+    try {
+      handle = await runServe({ configPath: path.join(root, "mkdocsgen.yml"), port: 0, verbose: false }, silentLogger());
+      closers.push(() => handle!.close());
+
+      const messages = await waitForServeMessage(handle.port, () => {
+        writeServeConfig(root, ["site:", "  title: Port Changed", "docs_dir: docs", "output_dir: site", "serve:", "  port: 3999"]);
+      }, (received) => received.some((m) => m.type === "reload" || m.type === "error"));
+
+      expect(messages.some((m) => m.type === "error")).toBe(false);
+      const html = await (await fetch(`http://127.0.0.1:${handle.port}/index.html`)).text();
+      expect(html).toContain("Port Changed");
+    } finally {
+      if (handle) {
+        await handle.close();
+      }
+      safeRmSync(root);
+    }
+  }, 30000);
+});
+
+describe("assertServeSettingsUnchanged", () => {
+  /**
+   * 比較用の最小限の設定を作る
+   */
+  function settings(outputDirAbs: string, port: number): Pick<ResolvedConfig, "outputDirAbs" | "serve">
+  {
+    return { outputDirAbs, serve: { port } };
+  }
+
+  it("出力先が変わると再起動を促すConfigErrorになる", () => {
+    expect(() => assertServeSettingsUnchanged(settings("/a/site", 3000), settings("/a/other", 3000), 0))
+      .toThrow("output_dir: 開発サーバーの再起動が必要です");
+  });
+
+  it("--port未指定で設定ファイルのportが変わると再起動を促すConfigErrorになる", () => {
+    expect(() => assertServeSettingsUnchanged(settings("/a/site", 3000), settings("/a/site", 4000), undefined))
+      .toThrow(ConfigError);
+    expect(() => assertServeSettingsUnchanged(settings("/a/site", 3000), settings("/a/site", 4000), undefined))
+      .toThrow("serve.port: 開発サーバーの再起動が必要です");
+  });
+
+  it("--port指定時（0を含む）は設定ファイルのport変更を許容する", () => {
+    expect(() => assertServeSettingsUnchanged(settings("/a/site", 3000), settings("/a/site", 4000), 0)).not.toThrow();
+    expect(() => assertServeSettingsUnchanged(settings("/a/site", 3000), settings("/a/site", 4000), 8080)).not.toThrow();
+  });
+
+  it("変更が無ければ何もしない", () => {
+    expect(() => assertServeSettingsUnchanged(settings("/a/site", 3000), settings("/a/site", 3000), undefined)).not.toThrow();
+  });
 });

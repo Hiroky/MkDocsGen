@@ -1,6 +1,5 @@
-import path from "node:path";
-import { loadProjectEnv } from "../config/env.js";
-import { loadConfig, ConfigError } from "../config/load.js";
+import { applyProjectEnv } from "../config/env.js";
+import { ConfigError, loadConfigWithEnvironment } from "../config/load.js";
 import type { ResolvedConfig } from "../config/schema.js";
 import type { Logger } from "../logger.js";
 import { fullBuild, rebuildDocs, type DevBuildState } from "./rebuild.js";
@@ -32,9 +31,14 @@ export interface ServeHandle {
 export async function runServe(options: ServeOptions, logger: Logger): Promise<ServeHandle>
 {
   // 初回は設定読込とフルビルドを同期的に成功させる（失敗時は起動しない）
-  let config = loadConfig(options.configPath);
-  // mkdocsgen.ymlと同じフォルダの.envがあれば読み込む（プラグインより前・シェルのenvは上書きしない）
-  loadProjectEnv(config.configDir);
+  const initial = loadConfigWithEnvironment(options.configPath);
+  let config = initial.config;
+  // 起動時の環境スナップショットをサーバーの寿命中保持し、YAML再読込でも同じ値で展開する。
+  // .envや外部の環境変数を変えた場合は再起動で反映する（process.envへ反映済みの古い値との食い違いを避ける）
+  const environment = initial.environment;
+  // 既存プラグインがprocess.envを直接参照できるよう、.envの値は初回だけ反映する
+  // （プラグインより前・シェルのenvは上書きしない）
+  applyProjectEnv(environment.projectEntries);
   logger.info("初回ビルドを実行しています...");
   let state: DevBuildState = await fullBuild(config, logger);
 
@@ -67,9 +71,14 @@ export async function runServe(options: ServeOptions, logger: Logger): Promise<S
     try {
       if (hasConfig) {
         logger.info("設定ファイルの変更を検出したためフルビルドします");
-        config = loadConfig(options.configPath);
-        loadProjectEnv(config.configDir);
-        state = await fullBuild(config, logger);
+        // 起動時と同じ環境スナップショットで展開する（.envは読み直さない）
+        const nextConfig = loadConfigWithEnvironment(options.configPath, environment).config;
+        // HTTPサーバーは起動時の出力先・ポートに固定されているため、変わる場合は適用せず再起動を促す
+        assertServeSettingsUnchanged(config, nextConfig, options.port);
+        const nextState = await fullBuild(nextConfig, logger);
+        // 読込・ビルドの両方が成功してから差し替え、失敗時は直前の有効な状態を維持する
+        config = nextConfig;
+        state = nextState;
         // 監視対象パスが変わった可能性があるためウォッチャを張り直す
         await watcher.close();
         watcher = attachWatcher(config, (nextEvents) => {
@@ -123,6 +132,25 @@ export async function runServe(options: ServeOptions, logger: Logger): Promise<S
       await staticServer.close();
     }
   };
+}
+
+/**
+ * YAML再読込で開発サーバーの再起動が必要な設定（配信ルート・有効ポート）が変わっていないか確認する
+ */
+export function assertServeSettingsUnchanged(
+  current: Pick<ResolvedConfig, "outputDirAbs" | "serve">,
+  next: Pick<ResolvedConfig, "outputDirAbs" | "serve">,
+  cliPort: number | undefined
+): void
+{
+  // 静的サーバーは起動時の出力ディレクトリを配信し続けるため、変更すると監視と配信がずれる
+  if (current.outputDirAbs !== next.outputDirAbs) {
+    throw new ConfigError("output_dir: 開発サーバーの再起動が必要です");
+  }
+  // CLIの--portが指定されている場合は設定ファイルのportは使われないので、変更しても影響しない
+  if (cliPort === undefined && current.serve.port !== next.serve.port) {
+    throw new ConfigError("serve.port: 開発サーバーの再起動が必要です");
+  }
 }
 
 /**

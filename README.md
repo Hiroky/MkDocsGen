@@ -53,6 +53,18 @@ site:
   title: My Docs
 ```
 
+### 環境変数で設定を切り替える
+
+`mkdocsgen.yml` の文字列値には `${VAR}` / `${VAR:-default}` で環境変数を埋め込めます。同じ設定ファイルをローカル・CI・公開環境で使い回せます。
+
+```yaml
+site:
+  title: '${SITE_TITLE:-My Documentation}'
+output_dir: '${OUTPUT_DIR:-site}'
+```
+
+値の優先順位は「シェル / CI の環境変数」→「`mkdocsgen.yml` と同じディレクトリの `.env`」→「`:-` のデフォルト値」です。デフォルト無しの `${VAR}` が未設定ならエラーになります。`${...}` を文字どおり書きたい場合は `$${...}` とエスケープします。詳細は [設定ガイド](./docs/guide/configuration.md#環境変数の展開) を参照してください。
+
 ## 主な機能
 
 ### Markdown 執筆機能
