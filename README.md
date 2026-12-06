@@ -39,17 +39,17 @@ npx mkdocsgen build
 
 ### GitHub Releases からインストール
 
-[Releases](https://github.com/Hiroky/MkDocsGen/releases) にビルド済みのパッケージ（`mkdocsgen-<version>.tgz`）を添付しています。URL を指定するとそのままインストールできます。
+[Releases](https://github.com/Hiroky/MkDocsGen/releases) にビルド済みのパッケージ（`mkdocsgen-<version>.tgz`）を添付しています。URL を指定するとそのままインストールできます（例は v0.2.0。他のバージョンは URL 中の 2 か所のバージョンを置き換えてください）。
 
 ```bash
-npm install -D https://github.com/Hiroky/MkDocsGen/releases/download/v0.1.0/mkdocsgen-0.1.0.tgz
+npm install -D https://github.com/Hiroky/MkDocsGen/releases/download/v0.2.0/mkdocsgen-0.2.0.tgz
 ```
 
 ダウンロードしたファイルを指定してもインストールできます。同じリリースの `SHA256SUMS.txt` でファイルの改ざんがないか確認できます。
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-npm install -D ./mkdocsgen-0.1.0.tgz
+npm install -D ./mkdocsgen-0.2.0.tgz
 ```
 
 ## 最小のプロジェクト構成
@@ -212,15 +212,15 @@ npm run dev -- build --clean --strict
 `v<package.json の version>` 形式のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が型チェック・ビルド・テストを実行し、`npm pack` で作ったパッケージとチェックサムを GitHub Release に添付します。
 
 ```bash
-# package.json の version を更新してコミットとタグを作成する（例: 0.2.0）
-npm version 0.2.0
+# package.json の version を更新してコミットとタグを作成する（例: 0.3.0）
+npm version 0.3.0
 
 # コミットとタグを push してリリースを開始する
 git push origin main --follow-tags
 ```
 
 - タグと `package.json` の version が一致しない場合はリリースを中止します
-- `v0.2.0-rc.1` のようにハイフンを含むタグはプレリリースとして公開します
+- `v0.3.0-rc.1` のようにハイフンを含むタグはプレリリースとして公開します
 - 公開前に、作ったパッケージを空のプロジェクトへインストールして CLI が起動することを確認します
 
 ### ディレクトリ構成
