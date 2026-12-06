@@ -37,6 +37,21 @@ npx mkdocsgen serve
 npx mkdocsgen build
 ```
 
+### GitHub Releases からインストール
+
+[Releases](https://github.com/Hiroky/MkDocsGen/releases) にビルド済みのパッケージ（`mkdocsgen-<version>.tgz`）を添付しています。URL を指定するとそのままインストールできます。
+
+```bash
+npm install -D https://github.com/Hiroky/MkDocsGen/releases/download/v0.1.0/mkdocsgen-0.1.0.tgz
+```
+
+ダウンロードしたファイルを指定してもインストールできます。同じリリースの `SHA256SUMS.txt` でファイルの改ざんがないか確認できます。
+
+```bash
+sha256sum -c SHA256SUMS.txt
+npm install -D ./mkdocsgen-0.1.0.tgz
+```
+
 ## 最小のプロジェクト構成
 
 ```
@@ -191,6 +206,22 @@ npm run dev -- build --clean --strict
 | `npm run docs:serve` | 本リポジトリ内の利用ドキュメントを serve する |
 | `npm run bench` | 100 ページ規模のビルド性能を計測する |
 | `npm run test:perf` | 性能アサーション付きテストを実行する (`TEST_PERF=1`) |
+
+### リリース手順
+
+`v<package.json の version>` 形式のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が型チェック・ビルド・テストを実行し、`npm pack` で作ったパッケージとチェックサムを GitHub Release に添付します。
+
+```bash
+# package.json の version を更新してコミットとタグを作成する（例: 0.2.0）
+npm version 0.2.0
+
+# コミットとタグを push してリリースを開始する
+git push origin main --follow-tags
+```
+
+- タグと `package.json` の version が一致しない場合はリリースを中止します
+- `v0.2.0-rc.1` のようにハイフンを含むタグはプレリリースとして公開します
+- 公開前に、作ったパッケージを空のプロジェクトへインストールして CLI が起動することを確認します
 
 ### ディレクトリ構成
 

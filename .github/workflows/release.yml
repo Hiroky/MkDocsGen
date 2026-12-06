@@ -1,0 +1,103 @@
+name: Release
+
+# v1.2.3 形式のタグを push したときだけ、配布用パッケージを作って GitHub Release に添付する
+# （v1.2.3-rc.1 のようにハイフンを含むタグはプレリリースとして公開する）
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+# 同じタグのリリース処理が重複して走らないようにする（途中キャンセルはせず順番に処理する）
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# 既定では読み取り権限のみとし、リリース作成が必要なジョブだけ書き込み権限を付与する
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish GitHub Release
+    runs-on: ubuntu-latest
+    # ハングによるランナーの長時間占有を防止する
+    timeout-minutes: 20
+    permissions:
+      # GitHub Release の作成とファイル添付に必要
+      contents: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: "npm"
+
+      # タグと package.json の version がずれたまま公開されるのを防ぐ
+      # （tgz のファイル名と中身のバージョンは package.json から決まるため）
+      - name: Verify tag matches package.json version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_NAME" != "v${PACKAGE_VERSION}" ]; then
+            echo "::error::タグ ${TAG_NAME} と package.json の version (${PACKAGE_VERSION}) が一致しません"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # テストより先にビルドする（配布物検証テスト等がビルド済み成果物を前提にするため）
+      - name: Build artifacts
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      # 直前のステップでビルド済みのため、prepack による二重ビルドを --ignore-scripts で避ける
+      # 利用者が改ざんを確認できるよう、SHA-256 チェックサムも一緒に出力する
+      - name: Pack npm tarball
+        run: |
+          mkdir -p release-artifacts
+          npm pack --ignore-scripts --pack-destination release-artifacts
+          cd release-artifacts
+          sha256sum ./*.tgz > SHA256SUMS.txt
+          ls -l
+
+      # 公開前に、作った tarball を空のプロジェクトへインストールして CLI が起動することを確認する
+      - name: Smoke test packed tarball
+        run: |
+          TARBALL="$(ls "$PWD"/release-artifacts/*.tgz)"
+          SMOKE_DIR="$(mktemp -d)"
+          cd "$SMOKE_DIR"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$TARBALL"
+          npx --no-install mkdocsgen --version
+
+      # ハイフンを含むタグ（v1.2.3-rc.1 等）はプレリリースとして公開し、リリースノートは自動生成する
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          PRERELEASE_FLAG=""
+          case "$TAG_NAME" in
+            *-*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
+          gh release create "$TAG_NAME" \
+            release-artifacts/*.tgz \
+            release-artifacts/SHA256SUMS.txt \
+            --title "$TAG_NAME" \
+            --generate-notes \
+            --verify-tag \
+            $PRERELEASE_FLAG
