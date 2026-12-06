@@ -5,6 +5,7 @@ import { Logger } from "../logger.js";
 import { PluginError } from "../plugin/load.js";
 import { runServe } from "../server/serve.js";
 import { runInit } from "./init.js";
+import { readPackageVersion } from "./version.js";
 
 /**
  * --enable の値を配列へ蓄積する（commanderのrepeatableオプション用）
@@ -25,7 +26,8 @@ export function createProgram(): Command
   program
     .name("mkdocsgen")
     .description("Markdownファイル群から静的ドキュメントサイトを生成するドキュメントビルダー")
-    .version("0.1.0");
+    // バージョンはpackage.jsonから読み、npm versionでの更新に自動で追従させる
+    .version(readPackageVersion());
 
   // initコマンド: 設定ファイルとドキュメントの雛形をカレントディレクトリに生成する
   program
